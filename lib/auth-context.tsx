@@ -1,6 +1,7 @@
-'use client';
+ 'use client';
 
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { useChatStore } from '@/lib/store/useChatStore';
 import type { MemoryItem, UserResponse } from '@/types/api';
 import {
   deleteMemoryApi,
@@ -168,6 +169,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setMemoryItems([]);
     setPersonalMemories([]);
     localStorage.removeItem(STORAGE_KEY);
+    try {
+      // clear chat client state and persisted store on logout
+      useChatStore.getState().selectChat(null);
+      useChatStore.getState().setChats([]);
+      // clear persisted chat store key used by zustand
+      try {
+        localStorage.removeItem('medical-rag-store-v1');
+      } catch {}
+    } catch (e) {
+      /* ignore if store not available */
+    }
   };
 
   const savePersonalMemory = async (fact: string) => {

@@ -1,27 +1,59 @@
 'use client';
 
-import { useState } from 'react';
-import type { RagResponse } from '@/types/api';
+import { useState, useEffect, useRef } from 'react';
 import { askRagStream } from '@/lib/api/client';
+import { getMessages, postMessage, createChat } from '@/lib/api/chats';
 import { useAuth } from '@/lib/auth-context';
 import { detectPersonalInfo } from '@/lib/personal-info-detector';
 import { useChatStore, ConversationMessage } from '@/lib/store/useChatStore';
+import { normalizeBackendMessage } from '@/lib/api/normalize';
 import ChatMessage from './ChatMessage';
 import MessageInput from './MessageInput';
 import UserMessage from './UserMessage';
 import PersonalMemoryModal from './PersonalMemoryModal';
+import NewChatModal from './NewChatModal';
 
 export default function ChatThread() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // use zustand store for messages and dev flag
   const messages = useChatStore((s) => s.messages);
   const setMessages = useChatStore((s) => s.setMessages);
   const dev = useChatStore((s) => s.dev);
   const setDev = useChatStore((s) => s.setDev);
+  const selectedChatId = useChatStore((s) => s.selectedChatId);
+  const setMessagesForChat = useChatStore((s) => s.setMessagesForChat);
+  const addMessage = useChatStore((s) => s.addMessage);
+  const clearMessages = useChatStore((s) => s.clearMessages);
+  const justCreatedChatIdRef = useRef<string | null>(null);
 
-  // Auth and Personal Memory context
+  useEffect(() => {
+    let mounted = true;
+    const load = async () => {
+      if (!selectedChatId) {
+        clearMessages();
+        return;
+      }
+      // Skip the fetch for a chat we just created in this session — it has
+      // no messages yet server-side, and we're about to add them locally.
+      if (justCreatedChatIdRef.current === selectedChatId) {
+        justCreatedChatIdRef.current = null;
+        return;
+      }
+      try {
+        const msgs = await getMessages(selectedChatId);
+        if (!mounted) return;
+        const normalized: ConversationMessage[] = msgs.map((m: any) => normalizeBackendMessage(m));
+        setMessagesForChat(selectedChatId, normalized);
+        setMessages(normalized);
+      } catch (err) {
+        console.warn('Failed to load chat messages', err);
+      }
+    };
+    load();
+    return () => { mounted = false; };
+  }, [selectedChatId, setMessagesForChat, setMessages, clearMessages]);
+
   const {
     user,
     activePersonalContext,
@@ -31,14 +63,70 @@ export default function ChatThread() {
     clearPersonalMemories,
   } = useAuth();
 
-  // Modal control state
   const [modalOpen, setModalOpen] = useState(false);
   const [detectedText, setDetectedText] = useState('');
   const [pendingQuery, setPendingQuery] = useState<string | null>(null);
   const [showMemoriesDrawer, setShowMemoriesDrawer] = useState(false);
 
+  // --- New-chat title prompt plumbing ---
+  const [chatTitleModalOpen, setChatTitleModalOpen] = useState(false);
+  const [creatingChat, setCreatingChat] = useState(false);
+  const titleResolveRef = useRef<((title: string | null) => void) | null>(null);
+
+  const promptForChatTitle = (): Promise<string | null> => {
+    setChatTitleModalOpen(true);
+    return new Promise((resolve) => {
+      titleResolveRef.current = resolve;
+    });
+  };
+
+  const handleTitleConfirm = (title: string) => {
+    setChatTitleModalOpen(false);
+    titleResolveRef.current?.(title);
+    titleResolveRef.current = null;
+  };
+
+  const handleTitleCancel = () => {
+    setChatTitleModalOpen(false);
+    titleResolveRef.current?.(null);
+    titleResolveRef.current = null;
+  };
+
+  /** If no chat is active, prompts the user for a title and creates the chat.
+   * Returns null if the user cancels (message still sends, just unsaved to a chat) or is a guest. */
+  const ensureChat = async (): Promise<string | null> => {
+    const currentSelected = useChatStore.getState().selectedChatId;
+    if (currentSelected) return currentSelected;
+    if (!user) return null;
+
+    const typedTitle = await promptForChatTitle();
+    if (typedTitle === null) return null;
+
+    const chatTitle = typedTitle.trim() || 'Untitled Chat';
+
+    setCreatingChat(true);
+    try {
+      const newChat = await createChat(chatTitle);
+      if (!newChat || !newChat.id) return null;
+
+      const chatId = String(newChat.id);
+      justCreatedChatIdRef.current = chatId; // suppress the redundant fetch-and-wipe
+      useChatStore.getState().addChat({ id: chatId, title: newChat.title || chatTitle });
+      useChatStore.getState().selectChat(chatId);
+      return chatId;
+    } catch (e) {
+      console.error('Chat creation failed', e);
+      return null;
+    } finally {
+      setCreatingChat(false);
+    }
+  };
+
   const executeSend = async (query: string, overridePersonalContext?: string) => {
     setError(null);
+
+    const targetChatId = await ensureChat();
+
     const userMsg: ConversationMessage = { id: `u-${Date.now()}`, role: 'user', text: query };
     const assistantId = `a-${Date.now()}`;
     const assistantMsg: ConversationMessage = {
@@ -48,8 +136,13 @@ export default function ChatThread() {
       streamingText: '',
     };
 
-    setMessages([...useChatStore.getState().messages, userMsg, assistantMsg]);
+    addMessage(userMsg);
+    addMessage(assistantMsg);
     setLoading(true);
+
+    if (targetChatId) {
+      postMessage(targetChatId, { sender: 'user', content: query }).catch((e) => console.warn('persist user msg failed', e));
+    }
 
     const contextToUse = overridePersonalContext !== undefined ? overridePersonalContext : activePersonalContext;
 
@@ -84,7 +177,14 @@ export default function ChatThread() {
         )
       );
 
-      // Check if backend detected personal medical info in query
+      if (targetChatId) {
+        try {
+          await postMessage(targetChatId, { sender: 'assistant', content: finalResult.answer, metadata: finalResult });
+        } catch (err) {
+          console.warn('Failed to persist assistant message', err);
+        }
+      }
+
       if (finalResult.has_personal_info && finalResult.extracted_personal_info) {
         const extracted = finalResult.extracted_personal_info;
         const isAlreadySaved = personalMemories.some(
@@ -106,13 +206,11 @@ export default function ChatThread() {
   };
 
   const handleUserSubmit = async (query: string) => {
-    // Detect if the query contains personal medical/history details ONLY for logged in users
     if (user) {
       const detection = detectPersonalInfo(query);
 
       if (detection.hasPersonalInfo && detection.extractedContext) {
-        // Check if this exact fact is already saved
-        const isAlreadySaved = personalMemories.some(m =>
+        const isAlreadySaved = personalMemories.some((m) =>
           m.toLowerCase().includes(detection.extractedContext.toLowerCase())
         );
 
@@ -125,7 +223,6 @@ export default function ChatThread() {
       }
     }
 
-    // No new personal info detected or user is guest, proceed with normal execution
     await executeSend(query);
   };
 
@@ -154,7 +251,6 @@ export default function ChatThread() {
 
   return (
     <div className="flex min-h-[calc(100vh-4rem)] flex-col md:min-h-screen">
-      {/* Header Bar */}
       <div className="border-b border-slate-200 bg-white px-4 py-5 sm:px-6 lg:px-10">
         <div className="mx-auto max-w-4xl flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -164,7 +260,6 @@ export default function ChatThread() {
             </p>
           </div>
 
-          {/* Active Personal Memory Pill */}
           {personalMemories.length > 0 && (
             <button
               onClick={() => setShowMemoriesDrawer(!showMemoriesDrawer)}
@@ -179,7 +274,6 @@ export default function ChatThread() {
           )}
         </div>
 
-        {/* Collapsible Active Memories Drawer */}
         {showMemoriesDrawer && personalMemories.length > 0 && (
           <div className="mx-auto max-w-4xl mt-3 rounded-2xl border border-blue-100 bg-blue-50/70 p-4">
             <div className="flex items-center justify-between mb-2">
@@ -225,8 +319,7 @@ export default function ChatThread() {
               <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-slate-500">
                 Answers are grounded in your uploaded documents and include evidence citations when available.
               </p>
-              
-              {/* Sample personal question suggestion pills */}
+
               <div className="mt-6 flex flex-wrap justify-center gap-2 max-w-lg mx-auto">
                 <button
                   onClick={() => handleUserSubmit("I am 45 years old with hypertension (165/105). What lifestyle changes are recommended?")}
@@ -269,12 +362,18 @@ export default function ChatThread() {
 
       <MessageInput loading={loading} dev={dev} onDevChange={setDev} onSubmit={handleUserSubmit} />
 
-      {/* Pop-up modal for saving personal memory */}
       <PersonalMemoryModal
         isOpen={modalOpen}
         detectedText={detectedText}
         onSave={handleSaveMemoryModal}
         onSkip={handleSkipMemoryModal}
+      />
+
+      <NewChatModal
+        isOpen={chatTitleModalOpen}
+        onConfirm={handleTitleConfirm}
+        onCancel={handleTitleCancel}
+        loading={creatingChat}
       />
     </div>
   );

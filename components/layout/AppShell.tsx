@@ -6,6 +6,7 @@ import { useState } from 'react';
 import ThemeToggle from '@/components/theme-toggle';
 import { AuthProvider, useAuth } from '@/lib/auth-context';
 import AuthModal from '@/components/auth/AuthModal';
+import ChatList from '@/components/chat/ChatList';
 
 export default function AppShell({ children }: { children: React.ReactNode }) {
   return (
@@ -98,11 +99,18 @@ function AppShellContent({ children }: { children: React.ReactNode }) {
 
         <nav className="space-y-2 p-4" aria-label="Main navigation">
           <NavItem href="/chat" active={active('/chat')} onClick={() => setOpen(false)} icon="💬" label="Chat" />
-          <NavItem href="/dashboard" active={active('/dashboard')} onClick={() => setOpen(false)} icon="📊" label="Dashboard" />
-          <NavItem href="/upload" active={active('/upload')} onClick={() => setOpen(false)} icon="📄" label="Upload Documents" />
+          {/* Chat list inserted below the Chat nav item */}
+          <div className="mt-2">
+            <ChatList />
+          </div>
         </nav>
 
         <div className="mt-auto border-t border-slate-100 p-4 space-y-3">
+          {/* Keep Dashboard and Upload pinned to bottom of the sidebar */}
+          <div className="mb-3 space-y-2">
+            <NavItem href="/dashboard" active={active('/dashboard')} onClick={() => setOpen(false)} icon="📊" label="Dashboard" />
+            <NavItem href="/upload" active={active('/upload')} onClick={() => setOpen(false)} icon="📄" label="Upload Documents" />
+          </div>
           {user ? (
             <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
               <div className="flex items-center justify-between">
